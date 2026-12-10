@@ -2,15 +2,23 @@ use commkit::{ByteTransfer, DataLink};
 use commkit_uart::{UartConfig, UartDataLink, UartError, UartPacket};
 use embedded_hal_nb::serial::{Error as _, ErrorKind, Read, Write};
 
-/// UART data link over any `embedded-hal-nb` serial port, e.g. `stm32f4xx_hal::serial::Serial`
-///
-/// The port's baud rate and framing are set when the HAL builds it. `recv` drains whatever bytes
-/// the peripheral has buffered, up to `N` per call. `send` blocks until every byte has been handed
-/// to the transmit register.
+/// A failed UART transmission and the prefix already handed to hardware.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UartTxError {
+    pub error: UartError,
+    /// Prefix already handed to hardware. Never retry that prefix automatically.
+    pub written: usize,
+}
+
+/// UART data link over any `embedded-hal-nb` serial port.
+/// Configuration is set when the HAL builds the port. Receive drains up to N bytes;
+/// send enqueues a packet and poll_tx advances it through physical completion.
 pub struct UartLink<S, const N: usize> {
     serial: S,
     /// Error hit mid-read after some bytes were already collected, reported on the next `recv`
     pending_error: Option<UartError>,
+    tx: Option<UartPacket<N>>,
+    written: usize,
 }
 
 impl<S, const N: usize> UartLink<S, N>
@@ -18,7 +26,12 @@ where
     S: Read<u8> + Write<u8>,
 {
     pub fn new(serial: S) -> Self {
-        Self { serial, pending_error: None }
+        Self {
+            serial,
+            pending_error: None,
+            tx: None,
+            written: 0,
+        }
     }
 
     pub fn inner(&mut self) -> &mut S {
@@ -27,6 +40,41 @@ where
 
     pub fn release(self) -> S {
         self.serial
+    }
+
+    /// False while pending; true once the line has drained. On failure, abort the
+    /// protocol transfer rather than resending the entire partially written packet.
+    pub fn poll_tx(&mut self) -> Result<bool, UartTxError> {
+        let Some(packet) = self.tx.as_ref() else {
+            return Ok(true);
+        };
+        while self.written < packet.len() {
+            match self.serial.write(packet.as_bytes()[self.written]) {
+                Ok(()) => self.written += 1,
+                Err(nb::Error::WouldBlock) => return Ok(false),
+                Err(nb::Error::Other(error)) => {
+                    self.tx = None;
+                    return Err(UartTxError {
+                        error: to_uart_error(error.kind()),
+                        written: self.written,
+                    });
+                }
+            }
+        }
+        match self.serial.flush() {
+            Ok(()) => {
+                self.tx = None;
+                Ok(true)
+            }
+            Err(nb::Error::WouldBlock) => Ok(false),
+            Err(nb::Error::Other(error)) => {
+                self.tx = None;
+                Err(UartTxError {
+                    error: to_uart_error(error.kind()),
+                    written: self.written,
+                })
+            }
+        }
     }
 }
 
@@ -38,10 +86,12 @@ where
     type PhysicalConfig = UartConfig;
     type Error = UartError;
 
-    fn send(&mut self, packet: Self::Packet) -> Result<(), Self::Error> {
-        for &byte in packet.as_bytes() {
-            nb::block!(self.serial.write(byte)).map_err(|e| to_uart_error(e.kind()))?;
+    fn send(&mut self, packet: &Self::Packet) -> Result<(), Self::Error> {
+        if self.tx.is_some() {
+            return Err(UartError::TxBusy);
         }
+        self.tx = Some(*packet);
+        self.written = 0;
         Ok(())
     }
 
@@ -57,7 +107,9 @@ where
                     packet.push(byte);
                 }
                 Err(nb::Error::WouldBlock) => break,
-                Err(nb::Error::Other(e)) if packet.is_empty() => return Err(to_uart_error(e.kind())),
+                Err(nb::Error::Other(e)) if packet.is_empty() => {
+                    return Err(to_uart_error(e.kind()));
+                }
                 Err(nb::Error::Other(e)) => {
                     self.pending_error = Some(to_uart_error(e.kind()));
                     break;

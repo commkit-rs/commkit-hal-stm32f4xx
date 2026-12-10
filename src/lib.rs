@@ -6,6 +6,6 @@ mod uart;
 
 pub use bit_timing::{DEFAULT_SAMPLE_POINT, bit_timing};
 pub use can::CanLink;
-pub use uart::UartLink;
+pub use uart::{UartLink, UartTxError};
 
 pub use bxcan;

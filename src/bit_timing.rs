@@ -15,7 +15,9 @@ pub fn bit_timing(pclk_hz: u32, baud_rate: u32, sample_point_percent: u8) -> Opt
 
     let mut best: Option<(u32, u32, u32, u32)> = None;
     for tq in (TQ_MIN..=TQ_MAX).rev() {
-        let Some(tq_rate) = baud_rate.checked_mul(tq) else { continue };
+        let Some(tq_rate) = baud_rate.checked_mul(tq) else {
+            continue;
+        };
         if !pclk_hz.is_multiple_of(tq_rate) {
             continue;
         }

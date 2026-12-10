@@ -1,9 +1,9 @@
 use bxcan::filter::Mask32;
-use bxcan::{CanConfig, ExtendedId, FilterOwner, Fifo, Frame, Id, Instance, StandardId};
+use bxcan::{CanConfig, ExtendedId, Fifo, FilterOwner, Frame, Id, Instance, StandardId};
 use commkit::DataLink;
 use commkit_can::{
-    CanBusConfig, CanBusState, CanDataLink, CanError, CanErrorCounters, CanFrame, CanId, LoopbackMode, OneShotMode,
-    SamplePointControl,
+    CanBusConfig, CanBusState, CanDataLink, CanError, CanErrorCounters, CanFrame, CanId,
+    LoopbackMode, OneShotMode, SamplePointControl,
 };
 
 use crate::bit_timing::{DEFAULT_SAMPLE_POINT, bit_timing};
@@ -19,6 +19,7 @@ const ESR_BOFF: u32 = 1 << 2;
 pub struct CanLink<I: Instance> {
     can: bxcan::Can<I>,
     displaced: Option<Frame>,
+    tracked: Option<bxcan::Mailbox>,
     pclk_hz: u32,
     open_baud_rate: Option<u32>,
     sample_point: u8,
@@ -33,7 +34,9 @@ impl<I: Instance> CanLink<I> {
         I: FilterOwner,
     {
         let mut link = Self::new_without_filters(instance, pclk_hz);
-        link.can.modify_filters().enable_bank(0, Fifo::Fifo0, Mask32::accept_all());
+        link.can
+            .modify_filters()
+            .enable_bank(0, Fifo::Fifo0, Mask32::accept_all());
         link
     }
 
@@ -47,6 +50,7 @@ impl<I: Instance> CanLink<I> {
         Self {
             can,
             displaced: None,
+            tracked: None,
             pclk_hz,
             open_baud_rate: None,
             sample_point: DEFAULT_SAMPLE_POINT,
@@ -55,7 +59,8 @@ impl<I: Instance> CanLink<I> {
         }
     }
 
-    /// The underlying `bxcan` driver, for filters, interrupts and sleep control
+    /// The underlying driver. Do not clear TX flags, reconfigure, or enqueue frames
+    /// through it while a tracked transmission is pending.
     pub fn inner(&mut self) -> &mut bxcan::Can<I> {
         &mut self.can
     }
@@ -64,9 +69,72 @@ impl<I: Instance> CanLink<I> {
         self.can
     }
 
+    /// Completion-aware path for a transport driver. Serializes tracked packets so
+    /// mailbox displacement cannot lose the relationship to the transport token.
+    /// Keep that token in the wiring until poll_tx returns true or an error.
+    pub fn send_tracked(&mut self, packet: &CanFrame) -> Result<(), CanError> {
+        match self.state() {
+            CanBusState::Closed => return Err(CanError::NotOpen),
+            CanBusState::BusOff => return Err(CanError::BusOff),
+            _ => {}
+        }
+        if self.tracked.is_some() || self.displaced.is_some() || !self.can.is_transmitter_idle() {
+            return Err(CanError::TxBusy);
+        }
+        let frame = to_bxcan(packet)?;
+        self.can.clear_tx_interrupt();
+        match self.can.transmit(&frame) {
+            Ok(status) => {
+                self.tracked = Some(status.mailbox());
+                Ok(())
+            }
+            Err(nb::Error::WouldBlock) => Err(CanError::TxBusy),
+            Err(nb::Error::Other(never)) => match never {},
+        }
+    }
+
+    /// Poll physical completion of send_tracked. A failed/aborted mailbox is an
+    /// error, never a successful packet_tx_done. Read before clearing TX interrupts.
+    pub fn poll_tx(&mut self) -> Result<bool, CanError> {
+        if !self.is_open() {
+            return Err(CanError::NotOpen);
+        }
+        let Some(mailbox) = self.tracked else {
+            return Ok(true);
+        };
+        if self.state() == CanBusState::BusOff {
+            self.can.abort(mailbox);
+            self.tracked = None;
+            return Err(CanError::BusOff);
+        }
+        // Safety: aligned read-only access to CAN_TSR on the peripheral we own.
+        let tsr = unsafe {
+            core::ptr::read_volatile((I::REGISTERS as *const u8).add(0x08) as *const u32)
+        };
+        let flags = tsr >> (mailbox as u32 * 8);
+        if flags & 1 == 0 {
+            return Ok(false);
+        }
+        self.tracked = None;
+        self.can.clear_tx_interrupt();
+        if flags & 2 != 0 {
+            Ok(true)
+        } else {
+            Err(CanError::TransmitFailed)
+        }
+    }
+
+    pub fn abort_tracked(&mut self) {
+        if let Some(mailbox) = self.tracked.take() {
+            self.can.abort(mailbox);
+        }
+    }
+
     fn read_esr(&self) -> u32 {
         // Safety: aligned, read-only access to a status register of a peripheral this link owns
-        unsafe { core::ptr::read_volatile((I::REGISTERS as *const u8).add(ESR_OFFSET) as *const u32) }
+        unsafe {
+            core::ptr::read_volatile((I::REGISTERS as *const u8).add(ESR_OFFSET) as *const u32)
+        }
     }
 
     /// Applies a configuration change, leaving the peripheral in whichever open/closed state it was in
@@ -102,14 +170,17 @@ impl<I: Instance> DataLink for CanLink<I> {
     type PhysicalConfig = CanBusConfig;
     type Error = CanError;
 
-    fn send(&mut self, packet: Self::Packet) -> Result<(), Self::Error> {
+    fn send(&mut self, packet: &Self::Packet) -> Result<(), Self::Error> {
+        if self.tracked.is_some() {
+            return Err(CanError::TxBusy);
+        }
         match self.state() {
             CanBusState::Closed => return Err(CanError::NotOpen),
             CanBusState::BusOff => return Err(CanError::BusOff),
             CanBusState::ErrorActive | CanBusState::ErrorPassive => {}
         }
 
-        let frame = to_bxcan(&packet)?;
+        let frame = to_bxcan(packet)?;
         if !self.requeue_displaced() {
             return Err(CanError::TxBusy);
         }
@@ -131,7 +202,7 @@ impl<I: Instance> DataLink for CanLink<I> {
         self.requeue_displaced();
 
         match self.can.receive() {
-            Ok(frame) => Ok(Some(from_bxcan(&frame))),
+            Ok(frame) => from_bxcan(&frame).map(Some),
             Err(nb::Error::WouldBlock) => Ok(None),
             Err(nb::Error::Other(_)) => Err(CanError::Overrun),
         }
@@ -141,17 +212,26 @@ impl<I: Instance> DataLink for CanLink<I> {
 impl<I: Instance> CanDataLink for CanLink<I> {
     /// Blocks until the peripheral has synchronized with the bus (11 recessive bits)
     fn open(&mut self, config: &CanBusConfig) -> Result<(), CanError> {
+        if self.tracked.is_some() {
+            return Err(CanError::TxBusy);
+        }
         if config.fd_enabled {
             return Err(CanError::FdNotSupported);
         }
-        let btr = bit_timing(self.pclk_hz, config.baud_rate, self.sample_point).ok_or(CanError::UnsupportedBitTiming)?;
+        let btr = bit_timing(self.pclk_hz, config.baud_rate, self.sample_point)
+            .ok_or(CanError::UnsupportedBitTiming)?;
 
-        self.can.modify_config().set_bit_timing(btr).set_silent(config.listen_only).enable();
+        self.can
+            .modify_config()
+            .set_bit_timing(btr)
+            .set_silent(config.listen_only)
+            .enable();
         self.open_baud_rate = Some(config.baud_rate);
         Ok(())
     }
 
     fn close(&mut self) -> Result<(), CanError> {
+        self.abort_tracked();
         self.can.modify_config().leave_disabled();
         self.open_baud_rate = None;
         self.displaced = None;
@@ -175,12 +255,18 @@ impl<I: Instance> CanDataLink for CanLink<I> {
 
     fn error_counters(&self) -> CanErrorCounters {
         let esr = self.read_esr();
-        CanErrorCounters { tx: (esr >> 16) as u8, rx: (esr >> 24) as u8 }
+        CanErrorCounters {
+            tx: (esr >> 16) as u8,
+            rx: (esr >> 24) as u8,
+        }
     }
 }
 
 impl<I: Instance> LoopbackMode for CanLink<I> {
     fn set_loopback(&mut self, enable: bool) -> Result<(), CanError> {
+        if self.tracked.is_some() {
+            return Err(CanError::TxBusy);
+        }
         self.reconfigure(|config| config.set_loopback(enable));
         self.loopback = enable;
         Ok(())
@@ -193,6 +279,9 @@ impl<I: Instance> LoopbackMode for CanLink<I> {
 
 impl<I: Instance> OneShotMode for CanLink<I> {
     fn set_one_shot(&mut self, enable: bool) -> Result<(), CanError> {
+        if self.tracked.is_some() {
+            return Err(CanError::TxBusy);
+        }
         self.reconfigure(|config| config.set_automatic_retransmit(!enable));
         self.one_shot = enable;
         Ok(())
@@ -206,8 +295,12 @@ impl<I: Instance> OneShotMode for CanLink<I> {
 impl<I: Instance> SamplePointControl for CanLink<I> {
     /// While closed, the sample point is validated and applied on the next `open`
     fn set_sample_point(&mut self, percent: u8) -> Result<(), CanError> {
+        if self.tracked.is_some() {
+            return Err(CanError::TxBusy);
+        }
         if let Some(baud_rate) = self.open_baud_rate {
-            let btr = bit_timing(self.pclk_hz, baud_rate, percent).ok_or(CanError::UnsupportedBitTiming)?;
+            let btr = bit_timing(self.pclk_hz, baud_rate, percent)
+                .ok_or(CanError::UnsupportedBitTiming)?;
             self.reconfigure(|config| config.set_bit_timing(btr));
         } else if !(50..=95).contains(&percent) {
             return Err(CanError::UnsupportedBitTiming);
@@ -222,6 +315,7 @@ impl<I: Instance> SamplePointControl for CanLink<I> {
 }
 
 fn to_bxcan(packet: &CanFrame) -> Result<Frame, CanError> {
+    packet.validate()?;
     if packet.fd || packet.brs {
         return Err(CanError::FdNotSupported);
     }
@@ -243,7 +337,7 @@ fn to_bxcan(packet: &CanFrame) -> Result<Frame, CanError> {
     Ok(Frame::new_data(id, data))
 }
 
-fn from_bxcan(frame: &Frame) -> CanFrame {
+fn from_bxcan(frame: &Frame) -> Result<CanFrame, CanError> {
     let id = match frame.id() {
         Id::Standard(id) => CanId::Standard(id.as_raw()),
         Id::Extended(id) => CanId::Extended(id.as_raw()),
@@ -251,6 +345,12 @@ fn from_bxcan(frame: &Frame) -> CanFrame {
 
     match frame.data() {
         Some(data) => CanFrame::new(id, false, false, false, data),
-        None => CanFrame::new(id, false, false, true, &[0u8; MAX_CLASSIC_LEN][..frame.dlc() as usize]),
+        None => CanFrame::new(
+            id,
+            false,
+            false,
+            true,
+            &[0u8; MAX_CLASSIC_LEN][..frame.dlc() as usize],
+        ),
     }
 }
