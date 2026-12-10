@@ -1,7 +1,7 @@
 use bxcan::filter::Mask32;
 use bxcan::{CanConfig, ExtendedId, Fifo, FilterOwner, Frame, Id, Instance, StandardId};
 use commkit::DataLink;
-use commkit_can::{
+use commkit_link_can::{
     CanBusConfig, CanBusState, CanDataLink, CanError, CanErrorCounters, CanFrame, CanId,
     LoopbackMode, OneShotMode, SamplePointControl,
 };

@@ -28,7 +28,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "commkit-can"
+name = "commkit-link-can"
 version = "0.1.0"
 dependencies = [
  "commkit",
@@ -40,14 +40,14 @@ version = "0.1.0"
 dependencies = [
  "bxcan",
  "commkit",
- "commkit-can",
- "commkit-uart",
+ "commkit-link-can",
+ "commkit-link-uart",
  "embedded-hal-nb",
  "nb",
 ]
 
 [[package]]
-name = "commkit-uart"
+name = "commkit-link-uart"
 version = "0.1.0"
 dependencies = [
  "commkit",

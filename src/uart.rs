@@ -1,5 +1,5 @@
 use commkit::{ByteTransfer, DataLink};
-use commkit_uart::{UartConfig, UartDataLink, UartError, UartPacket};
+use commkit_link_uart::{UartConfig, UartDataLink, UartError, UartPacket};
 use embedded_hal_nb::serial::{Error as _, ErrorKind, Read, Write};
 
 /// A failed UART transmission and the prefix already handed to hardware.

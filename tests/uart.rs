@@ -1,6 +1,6 @@
 use commkit::DataLink;
 use commkit_hal_stm32f4xx::UartLink;
-use commkit_uart::{UartError, UartPacket};
+use commkit_link_uart::{UartError, UartPacket};
 use embedded_hal_nb::serial::{ErrorKind, ErrorType, Read, Write};
 
 #[derive(Default)]
