@@ -28,13 +28,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "commkit-link-can"
-version = "0.1.0"
-dependencies = [
- "commkit",
-]
-
-[[package]]
 name = "commkit-hal-stm32f4xx"
 version = "0.1.0"
 dependencies = [
@@ -44,6 +37,13 @@ dependencies = [
  "commkit-link-uart",
  "embedded-hal-nb",
  "nb",
+]
+
+[[package]]
+name = "commkit-link-can"
+version = "0.1.0"
+dependencies = [
+ "commkit",
 ]
 
 [[package]]

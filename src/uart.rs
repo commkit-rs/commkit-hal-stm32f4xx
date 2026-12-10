@@ -42,6 +42,14 @@ where
         self.serial
     }
 
+    /// Stop queuing bytes from the current packet. Bytes already handed to the
+    /// peripheral must still drain (poll the serial port's flush) before a new
+    /// transfer or shutdown. Returns the prefix handed to hardware.
+    pub fn cancel_tx(&mut self) -> usize {
+        self.tx = None;
+        core::mem::take(&mut self.written)
+    }
+
     /// False while pending; true once the line has drained. On failure, abort the
     /// protocol transfer rather than resending the entire partially written packet.
     pub fn poll_tx(&mut self) -> Result<bool, UartTxError> {
