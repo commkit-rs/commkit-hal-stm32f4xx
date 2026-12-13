@@ -1,11 +1,18 @@
-#![cfg_attr(not(test), no_std)]
+#![no_std]
 
 mod bit_timing;
 mod can;
+#[cfg(target_arch = "arm")]
+pub mod clock;
+#[cfg(all(target_arch = "arm", feature = "stm32f446"))]
+pub mod serial;
 mod uart;
 
 pub use bit_timing::{DEFAULT_SAMPLE_POINT, bit_timing};
 pub use can::CanLink;
-pub use uart::{UartLink, UartTxError};
+pub use commkit_link_uart::{StreamPacketLink, UartTxError};
+pub use uart::{Shutdown, UartStream};
+
+pub type UartLink<S, const N: usize> = StreamPacketLink<UartStream<S>, N>;
 
 pub use bxcan;
