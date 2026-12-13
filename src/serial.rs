@@ -1,6 +1,9 @@
-use crate::{Shutdown, UartStream};
+mod rx;
+pub use rx::usart2_rx_interrupt;
+
+use crate::{SetBaud, Shutdown, UartStream};
 use commkit::{ReadStream, Stream};
-use commkit_link_uart::{TrackedUart, UartConfig, UartError, UartPacket};
+use commkit_link_uart::{ConfigureUart, TrackedUart, UartConfig, UartError, UartPacket};
 use embedded_hal_nb::serial::{ErrorKind, ErrorType, Read, Write};
 use stm32f4xx_hal::pac::{GPIOA, RCC, USART2};
 
@@ -22,7 +25,10 @@ pub fn usart2_pa2_pa3<const N: usize>(
     pins: GPIOA,
     apb1_hz: u32,
     config: UartConfig,
-) -> Result<impl TrackedUart<Packet = UartPacket<N>> + Shutdown, InvalidUartConfig> {
+) -> Result<
+    impl TrackedUart<Packet = UartPacket<N>> + Shutdown + SetBaud + commkit::ConfigurableLink,
+    InvalidUartConfig,
+> {
     if N == 0 {
         return Err(InvalidUartConfig);
     }
@@ -35,25 +41,61 @@ pub fn usart2_pa2_pa3_stream(
     pins: GPIOA,
     apb1_hz: u32,
     config: UartConfig,
-) -> Result<impl Stream + ReadStream<Error = UartError> + Shutdown, InvalidUartConfig> {
+) -> Result<
+    impl Stream + ReadStream<Error = UartError> + Shutdown + SetBaud + ConfigureUart,
+    InvalidUartConfig,
+> {
     let baud = config.baud_rate;
-    if baud == 0 || config != UartConfig::new_8n1(baud) {
+    if config != UartConfig::new_8n1(baud) {
+        return Err(InvalidUartConfig);
+    }
+    let divisor = baud_divisor(apb1_hz, baud)?;
+    Ok(UartStream::new(Registers::new(
+        usart, pins, apb1_hz, divisor,
+    )))
+}
+
+/// Requires the USART2 vector to call `usart2_rx_interrupt`.
+pub fn usart2_pa2_pa3_irq_stream(
+    usart: USART2,
+    pins: GPIOA,
+    apb1_hz: u32,
+    config: UartConfig,
+    buffer: &'static mut [u8],
+) -> Result<
+    impl Stream + ReadStream<Error = UartError> + Shutdown + SetBaud + ConfigureUart,
+    InvalidUartConfig,
+> {
+    if buffer.is_empty() || config != UartConfig::new_8n1(config.baud_rate) {
+        return Err(InvalidUartConfig);
+    }
+    let divisor = baud_divisor(apb1_hz, config.baud_rate)?;
+    let mut port = Registers::new(usart, pins, apb1_hz, divisor);
+    port.interrupt_rx = true;
+    rx::enable(buffer);
+    Ok(UartStream::new(port))
+}
+
+fn baud_divisor(apb1_hz: u32, baud: u32) -> Result<u32, InvalidUartConfig> {
+    if baud == 0 {
         return Err(InvalidUartConfig);
     }
     let divisor = apb1_hz.checked_add(baud / 2).ok_or(InvalidUartConfig)? / baud;
     if !(16..=0xffff).contains(&divisor) {
         return Err(InvalidUartConfig);
     }
-    Ok(UartStream::new(Registers::new(usart, pins, divisor)))
+    Ok(divisor)
 }
 
 struct Registers {
     _usart: USART2,
+    interrupt_rx: bool,
     _pins: GPIOA,
+    apb1_hz: u32,
 }
 
 impl Registers {
-    fn new(usart: USART2, pins: GPIOA, divisor: u32) -> Self {
+    fn new(usart: USART2, pins: GPIOA, apb1_hz: u32, divisor: u32) -> Self {
         // SAFETY: USART2 and GPIOA are owned by this board. RCC clock-enable bits
         // are updated after clock setup; no interrupt handlers access them.
         unsafe {
@@ -70,7 +112,9 @@ impl Registers {
         }
         Self {
             _usart: usart,
+            interrupt_rx: false,
             _pins: pins,
+            apb1_hz,
         }
     }
 }
@@ -81,29 +125,37 @@ impl ErrorType for Registers {
 
 impl Read<u8> for Registers {
     fn read(&mut self) -> nb::Result<u8, ErrorKind> {
-        let base = USART2::ptr().addr();
-        // SAFETY: exclusive peripheral ownership. SR followed by DR clears errors.
-        let status = unsafe { read(base + SR) };
-        if status & USART_ERROR != 0 {
-            unsafe {
-                read(base + DR);
-            }
-            let error = if status & (1 << 3) != 0 {
-                ErrorKind::Overrun
-            } else if status & 1 != 0 {
-                ErrorKind::Parity
-            } else if status & (1 << 1) != 0 {
-                ErrorKind::FrameFormat
-            } else {
-                ErrorKind::Noise
-            };
-            return Err(nb::Error::Other(error));
+        if self.interrupt_rx {
+            rx::pop()
+        } else {
+            receive_byte()
         }
-        if status & RX_READY == 0 {
-            return Err(nb::Error::WouldBlock);
-        }
-        Ok(unsafe { read(base + DR) } as u8)
     }
+}
+
+fn receive_byte() -> nb::Result<u8, ErrorKind> {
+    let base = USART2::ptr().addr();
+    // SAFETY: exclusive peripheral ownership. SR followed by DR clears errors.
+    let status = unsafe { read(base + SR) };
+    if status & USART_ERROR != 0 {
+        unsafe {
+            read(base + DR);
+        }
+        let error = if status & (1 << 3) != 0 {
+            ErrorKind::Overrun
+        } else if status & 1 != 0 {
+            ErrorKind::Parity
+        } else if status & (1 << 1) != 0 {
+            ErrorKind::FrameFormat
+        } else {
+            ErrorKind::Noise
+        };
+        return Err(nb::Error::Other(error));
+    }
+    if status & RX_READY == 0 {
+        return Err(nb::Error::WouldBlock);
+    }
+    Ok(unsafe { read(base + DR) } as u8)
 }
 
 impl Write<u8> for Registers {
@@ -128,8 +180,35 @@ impl Write<u8> for Registers {
     }
 }
 
+impl SetBaud for Registers {
+    fn verify_baud(&self, baud: u32) -> Result<(), UartError> {
+        baud_divisor(self.apb1_hz, baud)
+            .map(|_| ())
+            .map_err(|_| UartError::Other)
+    }
+
+    fn set_baud(&mut self, baud: u32) -> Result<(), UartError> {
+        let divisor = baud_divisor(self.apb1_hz, baud).map_err(|_| UartError::Other)?;
+        let base = USART2::ptr().addr();
+        // SAFETY: exclusive ownership, TC includes the final stop bit.
+        unsafe {
+            if read(base + SR) & TX_COMPLETE == 0 {
+                return Err(UartError::TxBusy);
+            }
+            let control = read(base + CR1);
+            write(base + CR1, control & !(1 << 13));
+            write(base + BRR, divisor);
+            write(base + CR1, control);
+        }
+        Ok(())
+    }
+}
+
 impl Shutdown for Registers {
     fn shutdown(&mut self) {
+        if self.interrupt_rx {
+            rx::disable();
+        }
         // SAFETY: the response has drained and this object owns the UART and pins.
         unsafe {
             write(USART2::ptr().addr() + CR1, 0);

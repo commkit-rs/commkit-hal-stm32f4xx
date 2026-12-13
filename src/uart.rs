@@ -1,9 +1,62 @@
 use commkit::{BufferedStream, ReadStream, WriteStream};
-use commkit_link_uart::{StreamPacketLink, UartError};
+use commkit_link_uart::{ConfigureUart, StreamPacketLink, UartConfig, UartError};
 use embedded_hal_nb::serial::{Error as _, ErrorKind, Read, Write};
+
+pub trait SetBaud {
+    fn verify_baud(&self, baud: u32) -> Result<(), UartError>;
+
+    /// Call after the current transmission has physically drained.
+    fn set_baud(&mut self, baud: u32) -> Result<(), UartError>;
+}
+
+impl<S: SetBaud, const N: usize> SetBaud for StreamPacketLink<S, N> {
+    fn verify_baud(&self, baud: u32) -> Result<(), UartError> {
+        self.stream().verify_baud(baud)
+    }
+
+    fn set_baud(&mut self, baud: u32) -> Result<(), UartError> {
+        self.inner().set_baud(baud)
+    }
+}
+
+impl<S: SetBaud> ConfigureUart for UartStream<S> {
+    fn verify_uart(&self, config: &UartConfig) -> Result<(), UartError> {
+        if *config != UartConfig::new_8n1(config.baud_rate) {
+            return Err(UartError::Other);
+        }
+        self.serial.verify_baud(config.baud_rate)
+    }
+
+    fn apply_uart(&mut self, config: &UartConfig) -> Result<(), UartError> {
+        self.verify_uart(config)?;
+        self.set_baud(config.baud_rate)
+    }
+}
+
+impl<S: SetBaud> SetBaud for UartStream<S> {
+    fn verify_baud(&self, baud: u32) -> Result<(), UartError> {
+        self.serial.verify_baud(baud)
+    }
+
+    fn set_baud(&mut self, baud: u32) -> Result<(), UartError> {
+        if !self.drained {
+            return Err(UartError::TxBusy);
+        }
+        self.serial.set_baud(baud)
+    }
+}
 
 pub trait Shutdown {
     fn shutdown(&mut self);
+}
+
+impl<L: commkit::ConfigurableLink + Shutdown> Shutdown for commkit::ProfiledLink<L>
+where
+    L::PhysicalConfig: 'static,
+{
+    fn shutdown(&mut self) {
+        self.inner_mut().shutdown();
+    }
 }
 
 impl<S: Shutdown, const N: usize> Shutdown for StreamPacketLink<S, N> {

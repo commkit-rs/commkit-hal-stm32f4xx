@@ -1,9 +1,15 @@
+mod dual;
+mod filters;
+
+pub use dual::{DualCan, DualCanLink};
+
 use bxcan::filter::Mask32;
 use bxcan::{CanConfig, ExtendedId, Fifo, FilterOwner, Frame, Id, Instance, StandardId};
-use commkit::DataLink;
+use commkit::{ConfigurableLink, DataLink};
 use commkit_link_can::{
-    CanBusConfig, CanBusState, CanDataLink, CanError, CanErrorCounters, CanFrame, CanId,
-    LoopbackMode, OneShotMode, SamplePointControl,
+    CanBusConfig, CanBusState, CanDataLink, CanError, CanErrorCounters, CanFilter,
+    CanFilterBackend, CanFrame, CanId, CanRxQueueId, CanRxQueues, LoopbackMode, OneShotMode,
+    SamplePointControl, TrackedCan,
 };
 
 use crate::bit_timing::{DEFAULT_SAMPLE_POINT, bit_timing};
@@ -18,6 +24,8 @@ const ESR_BOFF: u32 = 1 << 2;
 
 pub struct CanLink<I: Instance> {
     can: bxcan::Can<I>,
+    filters: filters::Banks,
+    next_fifo: u8,
     displaced: Option<Frame>,
     tracked: Option<bxcan::Mailbox>,
     pclk_hz: u32,
@@ -40,6 +48,19 @@ impl<I: Instance> CanLink<I> {
         link
     }
 
+    /// Accept data frames for one standard or extended ID into FIFO 0.
+    pub fn new_filtered(instance: I, pclk_hz: u32, rx_id: CanId) -> Result<Self, CanError>
+    where
+        I: FilterOwner,
+    {
+        let mut link = Self::new_without_filters(instance, pclk_hz);
+        link.begin();
+        link.add(CanFilter::exact(rx_id))
+            .map_err(|_| CanError::InvalidId)?;
+        link.commit().map_err(|_| CanError::Unsupported)?;
+        Ok(link)
+    }
+
     pub fn new_without_filters(instance: I, pclk_hz: u32) -> Self {
         let can = bxcan::Can::builder(instance)
             .set_loopback(false)
@@ -49,6 +70,8 @@ impl<I: Instance> CanLink<I> {
 
         Self {
             can,
+            filters: filters::Banks::default(),
+            next_fifo: 0,
             displaced: None,
             tracked: None,
             pclk_hz,
@@ -69,6 +92,34 @@ impl<I: Instance> CanLink<I> {
         self.can
     }
 
+    fn timing(&self, config: &CanBusConfig) -> Result<u32, CanError> {
+        if config.fd_enabled || config.fd_baud_rate.is_some() {
+            return Err(CanError::FdNotSupported);
+        }
+        bit_timing(self.pclk_hz, config.baud_rate, self.sample_point)
+            .ok_or(CanError::UnsupportedBitTiming)
+    }
+
+    fn tx_idle(&self) -> bool {
+        self.tracked.is_none() && self.displaced.is_none() && self.can.is_transmitter_idle()
+    }
+
+    /// Start synchronization without waiting for a recessive bus.
+    pub fn start(&mut self, config: &CanBusConfig) -> Result<(), CanError> {
+        if !self.tx_idle() {
+            return Err(CanError::TxBusy);
+        }
+        let btr = self.timing(config)?;
+        self.can
+            .modify_config()
+            .set_bit_timing(btr)
+            .set_silent(config.listen_only)
+            .leave_disabled();
+        self.open_baud_rate = Some(config.baud_rate);
+        let _ = self.can.enable_non_blocking();
+        Ok(())
+    }
+
     /// Completion-aware path for a transport driver. Serializes tracked packets so
     /// mailbox displacement cannot lose the relationship to the transport token.
     /// Keep that token in the wiring until poll_tx returns true or an error.
@@ -78,7 +129,7 @@ impl<I: Instance> CanLink<I> {
             CanBusState::BusOff => return Err(CanError::BusOff),
             _ => {}
         }
-        if self.tracked.is_some() || self.displaced.is_some() || !self.can.is_transmitter_idle() {
+        if !self.tx_idle() || self.can.enable_non_blocking().is_err() {
             return Err(CanError::TxBusy);
         }
         let frame = to_bxcan(packet)?;
@@ -181,7 +232,7 @@ impl<I: Instance> DataLink for CanLink<I> {
         }
 
         let frame = to_bxcan(packet)?;
-        if !self.requeue_displaced() {
+        if self.can.enable_non_blocking().is_err() || !self.requeue_displaced() {
             return Err(CanError::TxBusy);
         }
 
@@ -196,12 +247,37 @@ impl<I: Instance> DataLink for CanLink<I> {
     }
 
     fn recv(&mut self) -> Result<Option<Self::Packet>, Self::Error> {
+        for _ in 0..2 {
+            let fifo = CanRxQueueId(self.next_fifo);
+            self.next_fifo ^= 1;
+            if let Some(frame) = self.recv_queue(fifo)? {
+                return Ok(Some(frame));
+            }
+        }
+        Ok(None)
+    }
+}
+
+impl<I: Instance> CanRxQueues for CanLink<I> {
+    fn queue_count(&self) -> usize {
+        2
+    }
+
+    fn recv_queue(&mut self, queue: CanRxQueueId) -> Result<Option<CanFrame>, CanError> {
         if !self.is_open() {
             return Err(CanError::NotOpen);
         }
+        if self.can.enable_non_blocking().is_err() {
+            return Ok(None);
+        }
         self.requeue_displaced();
 
-        match self.can.receive() {
+        let result = match queue.0 {
+            0 => self.can.rx0().receive(),
+            1 => self.can.rx1().receive(),
+            _ => return Err(CanError::Unsupported),
+        };
+        match result {
             Ok(frame) => from_bxcan(&frame).map(Some),
             Err(nb::Error::WouldBlock) => Ok(None),
             Err(nb::Error::Other(_)) => Err(CanError::Overrun),
@@ -212,21 +288,8 @@ impl<I: Instance> DataLink for CanLink<I> {
 impl<I: Instance> CanDataLink for CanLink<I> {
     /// Blocks until the peripheral has synchronized with the bus (11 recessive bits)
     fn open(&mut self, config: &CanBusConfig) -> Result<(), CanError> {
-        if self.tracked.is_some() {
-            return Err(CanError::TxBusy);
-        }
-        if config.fd_enabled {
-            return Err(CanError::FdNotSupported);
-        }
-        let btr = bit_timing(self.pclk_hz, config.baud_rate, self.sample_point)
-            .ok_or(CanError::UnsupportedBitTiming)?;
-
-        self.can
-            .modify_config()
-            .set_bit_timing(btr)
-            .set_silent(config.listen_only)
-            .enable();
-        self.open_baud_rate = Some(config.baud_rate);
+        self.start(config)?;
+        while self.can.enable_non_blocking().is_err() {}
         Ok(())
     }
 
@@ -259,6 +322,39 @@ impl<I: Instance> CanDataLink for CanLink<I> {
             tx: (esr >> 16) as u8,
             rx: (esr >> 24) as u8,
         }
+    }
+}
+
+impl<I: Instance> ConfigurableLink for CanLink<I> {
+    fn verify_config(&self, config: &CanBusConfig) -> Result<(), CanError> {
+        if config.listen_only {
+            return Err(CanError::Unsupported);
+        }
+        self.timing(config).map(|_| ())
+    }
+
+    fn apply_config(&mut self, config: &CanBusConfig) -> Result<(), CanError> {
+        if !self.is_open() {
+            return Err(CanError::NotOpen);
+        }
+        if config.listen_only {
+            return Err(CanError::Unsupported);
+        }
+        self.start(config)
+    }
+}
+
+impl<I: Instance> TrackedCan for CanLink<I> {
+    fn send_tracked(&mut self, frame: &CanFrame) -> Result<(), CanError> {
+        CanLink::send_tracked(self, frame)
+    }
+
+    fn poll_tx(&mut self) -> Result<bool, CanError> {
+        CanLink::poll_tx(self)
+    }
+
+    fn abort_tracked(&mut self) {
+        CanLink::abort_tracked(self)
     }
 }
 
@@ -314,6 +410,14 @@ impl<I: Instance> SamplePointControl for CanLink<I> {
     }
 }
 
+fn to_bxcan_id(id: CanId) -> Result<Id, CanError> {
+    match id {
+        CanId::Standard(raw) => StandardId::new(raw).map(Id::Standard),
+        CanId::Extended(raw) => ExtendedId::new(raw).map(Id::Extended),
+    }
+    .ok_or(CanError::InvalidId)
+}
+
 fn to_bxcan(packet: &CanFrame) -> Result<Frame, CanError> {
     packet.validate()?;
     if packet.fd || packet.brs {
@@ -324,10 +428,7 @@ fn to_bxcan(packet: &CanFrame) -> Result<Frame, CanError> {
         return Err(CanError::DataTooLong);
     }
 
-    let id: Id = match packet.id {
-        CanId::Standard(raw) => StandardId::new(raw).ok_or(CanError::InvalidId)?.into(),
-        CanId::Extended(raw) => ExtendedId::new(raw).ok_or(CanError::InvalidId)?.into(),
-    };
+    let id = to_bxcan_id(packet.id)?;
 
     // Remote frames carry no data, so the packet's length stands in for the requested DLC
     if packet.rtr {
