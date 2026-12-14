@@ -7,7 +7,7 @@ description = "Hardware commkit implementations for the STM32F4xx line of microc
 repository = "https://github.com/commkit-rs/commkit-hal-stm32f4xx"
 readme = "README.md"
 authors = ["Nick Daria <contact@nickdaria.com>"]
-categories = ["embedded", "no-std", "stm32"]
+categories = ["embedded", "no-std", "hardware-support"]
 keywords = ["stm32"]
 
 [features]
@@ -15,9 +15,9 @@ stm32f446 = ["dep:stm32f4xx-hal"]
 
 [dependencies]
 bxcan = "0.8"
-commkit = { path = "../commkit", version = "0.1.0" }
-commkit-link-can = { path = "../commkit-link-can", version = "0.1.0" }
-commkit-link-uart = { path = "../commkit-link-uart", version = "0.1.0" }
+commkit = { path = "../commkit", version = "0.2.0" }
+commkit-link-can = { path = "../commkit-link-can", version = "0.2.0" }
+commkit-link-uart = { path = "../commkit-link-uart", version = "0.2.0" }
 embedded-hal-nb = "1.0"
 nb = "1.1"
 

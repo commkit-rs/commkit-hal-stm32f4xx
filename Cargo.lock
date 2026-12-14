@@ -43,14 +43,14 @@ dependencies = [
 
 [[package]]
 name = "commkit"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fugit 0.6.0",
 ]
 
 [[package]]
 name = "commkit-hal-stm32f4xx"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bxcan",
  "commkit",
@@ -64,14 +64,14 @@ dependencies = [
 
 [[package]]
 name = "commkit-link-can"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "commkit",
 ]
 
 [[package]]
 name = "commkit-link-uart"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "commkit",
 ]
