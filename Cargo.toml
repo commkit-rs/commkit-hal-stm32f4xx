@@ -1,6 +1,6 @@
 [package]
 name = "commkit-hal-stm32f4xx"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 description = "Hardware commkit implementations for the STM32F4xx line of microcontrollers"
@@ -15,9 +15,9 @@ stm32f446 = ["dep:stm32f4xx-hal"]
 
 [dependencies]
 bxcan = "0.8"
-commkit = { path = "../commkit", version = "0.2.0" }
-commkit-link-can = { path = "../commkit-link-can", version = "0.2.0" }
-commkit-link-uart = { path = "../commkit-link-uart", version = "0.2.0" }
+commkit = { path = "../commkit", version = "0.3.0" }
+commkit-link-can = { path = "../commkit-link-can", version = "0.3.0" }
+commkit-link-uart = { path = "../commkit-link-uart", version = "0.3.0" }
 embedded-hal-nb = "1.0"
 nb = "1.1"
 
